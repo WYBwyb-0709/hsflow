@@ -1,0 +1,6 @@
+[12000:16312:1119/005744.222:ERROR:rarecc_manager.cpp(923)] UserJsonFile::Load failed
+[12000:16312:1119/005744.222:ERROR:rarecc_manager.cpp(674)] Load rarecc.dat failed: 
+[12000:16312:1119/005744.402:WARNING:kernel_parameter_setter.cc(150)] [KernelParameterSetter] NotifyDoublePinyinSchemeChanged failed, scheme=Sogou status=1
+[12000:16312:1119/005744.408:WARNING:t_skinfilemap.cpp(63)] SGRenderLog:CheckUpdate newMem.OpenMem Suc, szNewMem:Local\sgime_skin.v3.filemap.sogouime
+[12000:16312:1119/005744.408:WARNING:t_skinfilemap.cpp(65)] SGRenderLog:CheckUpdate finish: old version:1
+[12000:16312:1119/005744.408:WARNING:t_skinfilemap.cpp(67)] SGRenderLog:CheckUpdate finish: new version:3
