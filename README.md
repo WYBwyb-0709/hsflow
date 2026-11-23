@@ -171,6 +171,6 @@ MIT License - 详见 `LICENSE` 文件。
   title = {hsflow: Hypersonic Vehicle Design & Optimization Suite},
   author = {hsflow contributors},
   year = {2024},
-  url = {https://github.com/your-org/hsflow}
+  url = {https://github.com/WYBwyb-0709/hsflow}
 }
 ```
