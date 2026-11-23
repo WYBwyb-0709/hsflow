@@ -34,6 +34,7 @@ opt_checkpoints/
 *.stl
 *.png
 output.*
+*.log
 result.npz
 
 # Config secrets (if any)
