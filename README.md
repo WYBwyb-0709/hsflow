@@ -61,7 +61,7 @@ torchrun --nnodes=2 --nproc_per_node=4 --rdzv_backend=c10d --rdzv_endpoint=node1
 ```bash
 hsflow-gui
 # 或
-python -m hsflow.gui_main
+python gui_main.py
 ```
 
 ## 配置文件说明
@@ -134,7 +134,7 @@ best_x, best_obj = opt.optimize()
 
 1. `geometry.py` 中扩展 `param_bounds()` 与 `decode_design_vector()`
 2. `build_3d_vehicle()` 中实现新参数的 3D 建模
-3. 更新 `cli.py` / `gui_main.py` 对应 UI
+3. 更新 `cli_main.py` / `gui_main.py` 对应 UI
 
 ## 性能建议
 

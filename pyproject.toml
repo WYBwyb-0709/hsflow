@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "hsflow"
-version = "0.3.0"
+version = "5.0.0"
 description = "Hypersonic vehicle design & optimization suite (DE + CFD surrogate + distributed)"
 readme = "README.md"
 license = {text = "MIT"}
@@ -23,9 +23,12 @@ optional-dependencies = {
 }
 
 [project.scripts]
-hsflow = "hsflow.cli:main"
-hsflow-gui = "hsflow.gui_main:main"
+hsflow = "cli_main:main"
+hsflow-gui = "gui_main:main"
 hsflow-cluster = "launch_cluster:main"
+
+[tool.setuptools]
+py-modules = ["cli_main", "gui_main", "launch_cluster"]
 
 [tool.setuptools.packages.find]
 where = ["."]
