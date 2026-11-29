@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""分布式集群启动入口: torchrun --nproc_per_node=N launch_cluster.py --config ...
+"""分布式集群启动入口:
+    torchrun --nproc_per_node=N -m hsflow.launch_cluster --config configs/cluster.json
 
 功能:
   - torch.distributed 初始化 (nccl/gloo)
@@ -110,7 +111,9 @@ def main():
     master = is_master()
 
     # 设备选择
-    device = select_device("auto" if world_size == 1 else f"cuda:{rank % torch.cuda.device_count()}")
+    n_gpu = torch.cuda.device_count()
+    device = select_device("auto" if (world_size == 1 or n_gpu == 0)
+                           else "cuda:%d" % (rank % n_gpu))
     configure_torch(device, tf32=True, compile_mode="reduce-overhead")
 
     # 广播配置

@@ -70,6 +70,17 @@ class ViscousShellParams(object):
 class MultiPhysicsSolver(object):
     """原始类名 MultiPhysicsSolverGPU 的优化版, 保留旧名别名。"""
 
+    @staticmethod
+    def _one_sided_coefs(h0, h1):
+        """非均匀网格单侧二阶差分系数 (h0 内侧间距, h1 更内层间距)。"""
+        tiny = 1e-10
+        h0s = torch.where(h0.abs() < tiny, torch.full_like(h0, tiny), h0)
+        h1s = torch.where(h1.abs() < tiny, torch.full_like(h1, tiny), h1)
+        c0 = -(2 * h0s + h1s) / (h0s * (h0s + h1s) + 1e-12)
+        c1 = (h0s + h1s) / (h0s * h1s + 1e-12)
+        c2 = -h0s / (h1s * (h0s + h1s) + 1e-12)
+        return c0, c1, c2
+
     def __init__(self, grid, Mach, altitude, alpha, use_real_gas=True,
                  use_thermal=True, shell_params=None, device="cpu",
                  thermal_bc_type="isothermal", wall_temperature=None,
@@ -105,6 +116,27 @@ class MultiPhysicsSolver(object):
         self.face_centers = t(grid.face_centers)
         self.wall_distance = t(grid.wall_distance)
         self.wall_normal = t(grid.wall_normal)
+
+        # 几何系数预计算 (只依赖网格): 体积倒数 + 内点/边界差分系数
+        ivol = 1.0 / self.cell_vol
+        self._inv_cell_vol = torch.where(torch.isfinite(ivol), ivol,
+                                         torch.zeros_like(ivol))
+        cc = self.cell_centers
+        dx_mid = cc[2:, :, 0] - cc[:-2, :, 0]
+        dy_mid = cc[:, 2:, 1] - cc[:, :-2, 1]
+        tiny = 1e-10
+        self._inv_dx_mid = 1.0 / torch.where(dx_mid.abs() < tiny,
+                                             torch.full_like(dx_mid, tiny), dx_mid)
+        self._inv_dy_mid = 1.0 / torch.where(dy_mid.abs() < tiny,
+                                             torch.full_like(dy_mid, tiny), dy_mid)
+        self._gbc_xi0 = self._one_sided_coefs(cc[1, :, 0] - cc[0, :, 0],
+                                              cc[2, :, 0] - cc[1, :, 0])
+        self._gbc_xi1 = self._one_sided_coefs(cc[-1, :, 0] - cc[-2, :, 0],
+                                              cc[-2, :, 0] - cc[-3, :, 0])
+        self._gbc_et0 = self._one_sided_coefs(cc[:, 1, 1] - cc[:, 0, 1],
+                                              cc[:, 2, 1] - cc[:, 1, 1])
+        self._gbc_et1 = self._one_sided_coefs(cc[:, -1, 1] - cc[:, -2, 1],
+                                              cc[:, -2, 1] - cc[:, -3, 1])
 
         if getattr(grid, "wall_arc_length", None) is not None:
             self.s_wall = t(grid.wall_arc_length)
@@ -149,6 +181,9 @@ class MultiPhysicsSolver(object):
 
         # 残差缓冲区复用 (消除每步分配)
         self._residual = torch.zeros_like(self.Q)
+        self._Q0 = torch.empty_like(self.Q)
+        self._sqrt_vol = torch.sqrt(self.cell_vol)
+        self._zeros_j = torch.zeros(self.n_j - 1, dtype=f32, device=dev)
         self._no_grad_ctx = (torch.inference_mode if hasattr(torch, "inference_mode")
                              else torch.no_grad)
         self.use_compile = bool(compile)
@@ -188,33 +223,19 @@ class MultiPhysicsSolver(object):
     # 梯度 (中心 + 单侧二阶)
     # ------------------------------------------------------------------
     def compute_gradients(self, field):
-        cc = self.cell_centers
-        grad_x = torch.zeros_like(field)
-        grad_y = torch.zeros_like(field)
-        eps = torch.tensor(1e-10, device=field.device)
+        grad_x = torch.empty_like(field)
+        grad_y = torch.empty_like(field)
 
-        def coef_left(h0, h1):
-            h0s = torch.where(torch.abs(h0) < 1e-10, eps, h0)
-            h1s = torch.where(torch.abs(h1) < 1e-10, eps, h1)
-            c0 = -(2 * h0s + h1s) / (h0s * (h0s + h1s) + 1e-12)
-            c1 = (h0s + h1s) / (h0s * h1s + 1e-12)
-            c2 = -h0s / (h1s * (h0s + h1s) + 1e-12)
-            return c0, c1, c2
-
-        dx = cc[2:, :, 0] - cc[:-2, :, 0]
-        grad_x[1:-1, :] = (field[2:, :] - field[:-2, :]) / \
-            torch.where(torch.abs(dx) < 1e-10, eps, dx)
-        c0, c1, c2 = coef_left(cc[1, :, 0] - cc[0, :, 0], cc[2, :, 0] - cc[1, :, 0])
+        grad_x[1:-1, :] = (field[2:, :] - field[:-2, :]) * self._inv_dx_mid
+        c0, c1, c2 = self._gbc_xi0
         grad_x[0, :] = c0 * field[0, :] + c1 * field[1, :] + c2 * field[2, :]
-        c0, c1, c2 = coef_left(cc[-1, :, 0] - cc[-2, :, 0], cc[-2, :, 0] - cc[-3, :, 0])
-        grad_x[-1, :] = (c0 * field[-1, :] + c1 * field[-2, :] + c2 * field[-3, :])
+        c0, c1, c2 = self._gbc_xi1
+        grad_x[-1, :] = c0 * field[-1, :] + c1 * field[-2, :] + c2 * field[-3, :]
 
-        dy = cc[:, 2:, 1] - cc[:, :-2, 1]
-        grad_y[:, 1:-1] = (field[:, 2:] - field[:, :-2]) / \
-            torch.where(torch.abs(dy) < 1e-10, eps, dy)
-        c0, c1, c2 = coef_left(cc[:, 1, 1] - cc[:, 0, 1], cc[:, 2, 1] - cc[:, 1, 1])
+        grad_y[:, 1:-1] = (field[:, 2:] - field[:, :-2]) * self._inv_dy_mid
+        c0, c1, c2 = self._gbc_et0
         grad_y[:, 0] = c0 * field[:, 0] + c1 * field[:, 1] + c2 * field[:, 2]
-        c0, c1, c2 = coef_left(cc[:, -1, 1] - cc[:, -2, 1], cc[:, -2, 1] - cc[:, -3, 1])
+        c0, c1, c2 = self._gbc_et1
         grad_y[:, -1] = c0 * field[:, -1] + c1 * field[:, -2] + c2 * field[:, -3]
         return grad_x, grad_y
 
@@ -291,29 +312,27 @@ class MultiPhysicsSolver(object):
                         torch.where(mask_R.unsqueeze(-1), FR,
                                     torch.zeros_like(QL)))
 
-        if bool(mask_mid.any()):
-            if self.use_real_gas:
-                T_star_L = real_gas_T_from_p_rho_torch(p_star, rhoL_star)
-                T_star_R = real_gas_T_from_p_rho_torch(p_star, rhoR_star)
-                eL_star = real_gas_e_torch(T_star_L)
-                eR_star = real_gas_e_torch(T_star_R)
-            else:
-                gammaL = aL ** 2 * rhoL / (pL + 1e-12)
-                gammaR = aR ** 2 * rhoR / (pR + 1e-12)
-                gamma_star = 0.5 * (gammaL + gammaR)
-                eL_star = p_star / (rhoL_star * (gamma_star - 1) + 1e-12)
-                eR_star = p_star / (rhoR_star * (gamma_star - 1) + 1e-12)
+        # 无条件计算星区状态 (避免 .any() 造成的 host-device 同步, GPU 更快)
+        if self.use_real_gas:
+            T_star_L = real_gas_T_from_p_rho_torch(p_star, rhoL_star)
+            T_star_R = real_gas_T_from_p_rho_torch(p_star, rhoR_star)
+            eL_star = real_gas_e_torch(T_star_L)
+            eR_star = real_gas_e_torch(T_star_R)
+        else:
+            gammaL = aL ** 2 * rhoL / (pL + 1e-12)
+            gammaR = aR ** 2 * rhoR / (pR + 1e-12)
+            gamma_star = 0.5 * (gammaL + gammaR)
+            eL_star = p_star / (rhoL_star * (gamma_star - 1) + 1e-12)
+            eR_star = p_star / (rhoR_star * (gamma_star - 1) + 1e-12)
 
-            QL_star = torch.stack([rhoL_star, rhoL_star * uL_star, rhoL_star * vL_star,
-                                   rhoL_star * (0.5 * (SM ** 2 + utL ** 2) + eL_star)], dim=-1)
-            QR_star = torch.stack([rhoR_star, rhoR_star * uR_star, rhoR_star * vR_star,
-                                   rhoR_star * (0.5 * (SM ** 2 + utR ** 2) + eR_star)], dim=-1)
-            FL_star = flux(QL_star, uL_star, vL_star, p_star)
-            FR_star = flux(QR_star, uR_star, vR_star, p_star)
-            sel = mask_mid & (SM >= 0)
-            F = torch.where(sel.unsqueeze(-1), FL_star, F)
-            sel = mask_mid & (SM < 0)
-            F = torch.where(sel.unsqueeze(-1), FR_star, F)
+        QL_star = torch.stack([rhoL_star, rhoL_star * uL_star, rhoL_star * vL_star,
+                               rhoL_star * (0.5 * (SM ** 2 + utL ** 2) + eL_star)], dim=-1)
+        QR_star = torch.stack([rhoR_star, rhoR_star * uR_star, rhoR_star * vR_star,
+                               rhoR_star * (0.5 * (SM ** 2 + utR ** 2) + eR_star)], dim=-1)
+        FL_star = flux(QL_star, uL_star, vL_star, p_star)
+        FR_star = flux(QR_star, uR_star, vR_star, p_star)
+        F = torch.where((mask_mid & (SM >= 0)).unsqueeze(-1), FL_star, F)
+        F = torch.where((mask_mid & (SM < 0)).unsqueeze(-1), FR_star, F)
         return F
 
     # ------------------------------------------------------------------
@@ -323,6 +342,7 @@ class MultiPhysicsSolver(object):
         Q = self.Q
         residual = self._residual
         residual.zero_()
+        ivol = self._inv_cell_vol
 
         rho, u, v, p, T, a = self.primitive(Q)
         du_dx, du_dy = self.compute_gradients(u)
@@ -342,8 +362,8 @@ class MultiPhysicsSolver(object):
             ((dT_dx[:-1, :] + dT_dx[1:, :]) / 2, (dT_dy[:-1, :] + dT_dy[1:, :]) / 2),
             normal, (mu[:-1, :] + mu[1:, :]) / 2)
         flux = flux * area.unsqueeze(-1)
-        residual[:-1, :, :] -= flux / self.cell_vol[:-1, :].unsqueeze(-1)
-        residual[1:, :, :] += flux / self.cell_vol[1:, :].unsqueeze(-1)
+        residual[:-1, :, :] -= flux * ivol[:-1, :].unsqueeze(-1)
+        residual[1:, :, :] += flux * ivol[1:, :].unsqueeze(-1)
 
         # j 方向内部面
         QL, QR = Q[:, :-1, :], Q[:, 1:, :]
@@ -357,8 +377,8 @@ class MultiPhysicsSolver(object):
             ((dT_dx[:, :-1] + dT_dx[:, 1:]) / 2, (dT_dy[:, :-1] + dT_dy[:, 1:]) / 2),
             normal, (mu[:, :-1] + mu[:, 1:]) / 2)
         flux = flux * area.unsqueeze(-1)
-        residual[:, :-1, :] -= flux / self.cell_vol[:, :-1].unsqueeze(-1)
-        residual[:, 1:, :] += flux / self.cell_vol[:, 1:].unsqueeze(-1)
+        residual[:, :-1, :] -= flux * ivol[:, :-1].unsqueeze(-1)
+        residual[:, 1:, :] += flux * ivol[:, 1:].unsqueeze(-1)
 
         # 周期边界 (尾缘接缝)
         if self.n_j > 2:
@@ -373,14 +393,14 @@ class MultiPhysicsSolver(object):
                 ((dT_dx[:, -1] + dT_dx[:, 0]) / 2, (dT_dy[:, -1] + dT_dy[:, 0]) / 2),
                 normal, (mu[:, -1] + mu[:, 0]) / 2)
             flux = flux * area.unsqueeze(-1)
-            residual[:, -1, :] -= flux / self.cell_vol[:, -1].unsqueeze(-1)
-            residual[:, 0, :] += flux / self.cell_vol[:, 0].unsqueeze(-1)
+            residual[:, -1, :] -= flux * ivol[:, -1].unsqueeze(-1)
+            residual[:, 0, :] += flux * ivol[:, 0].unsqueeze(-1)
 
         # 壁面边界 (第一行单元的左侧面)
         _, u1, v1, p1, T1, _ = self.primitive(Q[0, :, :])
         if self.thermal and self.thermal_T is not None:
             if self.thermal_bc_type == "adiabatic":
-                T_wall_bc = T1.clone()
+                T_wall_bc = T1
             else:
                 T_wall_bc = self.thermal_T[:, 0]
         else:
@@ -408,22 +428,22 @@ class MultiPhysicsSolver(object):
 
         dT_dn = (T1 - T_wall_bc) / d_wall
         flux_vis_w = self.compute_viscous_flux(
-            Q[0, :, :].clone(),
+            Q[0, :, :],
             (du_dx[0, :], du_dy[0, :]),
             (dv_dx[0, :], dv_dy[0, :]),
             (dT_dn * nx_w, dT_dn * ny_w),
             normal_w,
             self._wall_viscosity(T_wall_bc, d_wall, du_dx, du_dy, dv_dx, dv_dy),
-            u_face=torch.zeros_like(u1), v_face=torch.zeros_like(v1))
+            u_face=self._zeros_j, v_face=self._zeros_j)
         flux_w = (flux_inv_w + flux_vis_w) * area_w.unsqueeze(-1)
-        residual[0, :, :] -= flux_w / self.cell_vol[0, :].unsqueeze(-1)
+        residual[0, :, :] -= flux_w * ivol[0, :].unsqueeze(-1)
 
         # 远场边界 (最后一行单元的右侧面)
         Q_inf_exp = self.Q_inf.unsqueeze(0).expand_as(Q[-1, :, :])
         residual[-1, :, :] -= (self.compute_flux_hllc(Q[-1, :, :], Q_inf_exp,
                                                       self.face_normal[1, -1, :, :]) *
-                               self.face_area[1, -1, :, :].unsqueeze(-1) /
-                               self.cell_vol[-1, :].unsqueeze(-1))
+                               self.face_area[1, -1, :, :].unsqueeze(-1) *
+                               ivol[-1, :].unsqueeze(-1))
         return residual
 
     def _wall_viscosity(self, T_wall_bc, d_wall, du_dx, du_dy, dv_dx, dv_dy):
@@ -455,21 +475,27 @@ class MultiPhysicsSolver(object):
         return self.compute_residual()
 
     def rk3_step(self, dt):
+        """SSP-RK3, 全程原地更新 (零额外分配)。"""
         with self._no_grad_ctx():
-            Q0 = self.Q.clone()
-            self.Q = Q0 + dt * self._residual_step()
-            self.Q = 0.75 * Q0 + 0.25 * (self.Q + dt * self._residual_step())
-            self.Q = (1.0 / 3) * Q0 + (2.0 / 3) * (self.Q + dt * self._residual_step())
+            Q0 = self._Q0
+            Q0.copy_(self.Q)
+            # 阶段 1: Q1 = Q0 + dt*R(Q0)
+            self.Q.add_(self._residual_step(), alpha=dt)
+            # 阶段 2: Q2 = 0.75*Q0 + 0.25*(Q1 + dt*R(Q1))
+            self.Q.add_(self._residual_step(), alpha=dt)
+            self.Q.mul_(0.25).add_(Q0, alpha=0.75)
+            # 阶段 3: Q3 = 1/3*Q0 + 2/3*(Q2 + dt*R(Q2))
+            self.Q.add_(self._residual_step(), alpha=dt)
+            self.Q.mul_(2.0 / 3.0).add_(Q0, alpha=1.0 / 3.0)
             # 密度/能量防护
-            self.Q[..., 0] = torch.clamp(self.Q[..., 0], min=1e-9)
-            self.Q[..., 3] = torch.clamp(self.Q[..., 3], min=1e-9)
+            self.Q[..., 0].clamp_(min=1e-9)
+            self.Q[..., 3].clamp_(min=1e-9)
 
     def compute_timestep(self):
         with self._no_grad_ctx():
             _, u, v, _, _, a = self.primitive(self.Q)
             speed = torch.sqrt(u ** 2 + v ** 2) + a
-            dx = torch.sqrt(self.cell_vol)
-            return float(torch.min(self.cfl * dx / speed))
+            return float(torch.min(self.cfl * self._sqrt_vol / speed))
 
     # ------------------------------------------------------------------
     # 壳层热传导: 批量隐式 Thomas (跨全部壁面节点并行)
@@ -532,6 +558,7 @@ class MultiPhysicsSolver(object):
                     log("torch.compile 已启用 (残差内核)")
             except Exception as e:
                 log("torch.compile 不可用, 使用 eager: %s" % e)
+        nan_check_freq = max(1, min(report_freq, 20))
         for it in range(max_iter):
             if stop_optimization.is_set():
                 raise StopOptimizationException("用户中止")
@@ -540,7 +567,8 @@ class MultiPhysicsSolver(object):
             self.rk3_step(dt)
             if self.thermal and self.thermal_T is not None:
                 self._thermal_step(dt)
-            if bool(torch.isnan(self.Q).any()):
+            # NaN 检查降频 (每次检查都会 host-device 同步, GPU 上开销明显)
+            if it % nan_check_freq == 0 and bool(torch.isnan(self.Q).any()):
                 raise RuntimeError("NaN detected")
 
             if it % report_freq == 0:

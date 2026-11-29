@@ -41,6 +41,19 @@ except ImportError:
     except ImportError:
         QT_API = "tkinter"
 
+        # 无 Qt 环境下的占位定义, 保证模块可导入 (GUI 功能需安装 PySide6/PyQt6)
+        class QObject(object):
+            def __init__(self, *args, **kwargs):
+                pass
+
+        class QMainWindow(object):
+            def __init__(self, *args, **kwargs):
+                pass
+
+        class Signal(object):
+            def __init__(self, *args, **kwargs):
+                pass
+
 import numpy as np
 
 from . import compat
@@ -464,6 +477,9 @@ class MainWindow(QMainWindow):
 
 def main():
     compat.ensure_utf8_stdio()
+    if QT_API not in ("PySide6", "PyQt6"):
+        print("未检测到 PySide6/PyQt6, 请先安装: pip install PySide6")
+        return
     app = QApplication.instance() or QApplication(sys.argv)
     app.setStyle("Fusion")
     win = MainWindow()

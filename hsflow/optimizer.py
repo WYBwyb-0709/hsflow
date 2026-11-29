@@ -172,9 +172,12 @@ class ParallelEvaluator(object):
 # ---------------------------------------------------------------------------
 def _fit_rbf(X, y):
     try:
-        from sklearn.interpolate import RBFInterpolator
-        return RBFInterpolator(np.asarray(X), np.asarray(y),
-                               kernel="thin_plate_spline", smoothing=1e-3)
+        from scipy.interpolate import RBFInterpolator
+        X = np.asarray(X, dtype=float)
+        y = np.asarray(y, dtype=float)
+        if X.ndim != 2 or len(X) < 3 or len(X) != len(y):
+            return None
+        return RBFInterpolator(X, y, kernel="thin_plate_spline", smoothing=1e-3)
     except Exception:
         return None
 
@@ -265,7 +268,15 @@ class HypersonicOptimizer(object):
             self._update_surrogate()
 
     def _update_surrogate(self):
-        self.surrogate_model = _fit_rbf(self.surrogate_X, self.surrogate_y)
+        # 仅使用当前设计维度的样本 (刚体/壳层两阶段维度不同, 混用会让 RBF 失效)
+        dim = len(self.bounds)
+        X = [x for x in self.surrogate_X if len(x) == dim]
+        y = [v for x, v in zip(self.surrogate_X, self.surrogate_y) if len(x) == dim]
+        if len(X) < self.min_samples_for_surrogate:
+            self.surrogate_model = None
+            return
+        self.surrogate_model = _fit_rbf(X[-self.max_surrogate_samples:],
+                                        y[-self.max_surrogate_samples:])
 
     def _surrogate_best(self, bounds, n_samples=400, rng=None):
         """代理全局极小值粗搜索 (供 DE 引导)。"""
@@ -328,7 +339,8 @@ class HypersonicOptimizer(object):
     # -- 并行 DE ----------------------------------------------------------
     def _parallel_objectives(self, population, progress_cb=None):
         def eval_one(x, p=None):
-            return evaluate_design_with_shell(x, self.params)
+            # p 由 ParallelEvaluator 按设备池派发 (含 device 覆盖), 必须透传
+            return evaluate_design_with_shell(x, p if p is not None else self.params)
 
         # 集群模式: torchrun 启动时自动切换跨节点并行
         if torch.distributed.is_available() and \
@@ -496,8 +508,9 @@ class HypersonicOptimizer(object):
 def scan_geometry_sweep(params, n_samples=30):
     """一维扫描翼型厚度参数, 返回 (扫描数组, 升阻比数组)。"""
     rng = np.random.default_rng(42)
-    lo = np.array([b[0] for b in ([(0.05, 0.2)] * 10 + [(1, 8)])])
-    hi = np.array([b[1] for b in ([(0.05, 0.2)] * 10 + [(1, 8)])])
+    bounds = [(0.05, 0.2)] * 5 + [(-0.2, -0.05)] * 5 + [(1, 8)]
+    lo = np.array([b[0] for b in bounds])
+    hi = np.array([b[1] for b in bounds])
     base = np.array(params.get('x0', [0.1] * 10 + [3.0]), dtype=float)
     span_vals = np.linspace(1.0, 8.0, n_samples)
     ld_vals = np.empty(n_samples)

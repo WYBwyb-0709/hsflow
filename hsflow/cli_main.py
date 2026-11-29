@@ -16,8 +16,21 @@ from .render import render_stl, colormap
 from .solver import stop_optimization
 
 
+def _resolve_config(path):
+    """相对配置路径在任意工作目录下都能找到 (回退到包内/项目 configs/)。"""
+    if os.path.isabs(path) or os.path.isfile(path):
+        return path
+    name = os.path.basename(path)
+    here = os.path.dirname(os.path.abspath(__file__))
+    for base in (here, os.path.dirname(here)):
+        cand = os.path.join(base, "configs", name)
+        if os.path.isfile(cand):
+            return cand
+    return path
+
+
 def _load_config(path):
-    with open(path, "r", encoding="utf-8") as f:
+    with open(_resolve_config(path), "r", encoding="utf-8") as f:
         cfg = json.load(f)
     return cfg
 
@@ -106,16 +119,8 @@ def _stl_for_render(opt_vars, params):
     return verts, faces
 
 
-def main(argv=None):
-    parser = argparse.ArgumentParser(
-        prog="hsflow",
-        description="高超声速飞行器设计套件 (CUDA 多卡 / OpenGL / 跨平台)")
-    sub = parser.add_subparsers(dest="cmd", required=True)
-
-    p = sub.add_parser("probe", help="探测设备 (CUDA/OpenGL/CPU)")
-    p.set_defaults(func=cmd_probe)
-
-    p = sub.add_parser("optimize", help="运行差分进化优化")
+def _add_opt_args(p):
+    """优化相关参数 (根解析器与 optimize 子命令共用)。"""
     p.add_argument("--config", default="configs/default.json")
     p.add_argument("--max-gen", type=int, default=None)
     p.add_argument("--pop", type=int, default=None)
@@ -125,6 +130,22 @@ def main(argv=None):
     p.add_argument("--export-png", action="store_true")
     p.add_argument("--save-result", default=None)
     p.add_argument("--verbose", action="store_true")
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(
+        prog="hsflow",
+        description="高超声速飞行器设计套件 (CUDA 多卡 / OpenGL / 跨平台)")
+    # 省略子命令时默认执行 optimize: hsflow --config configs/default.json
+    _add_opt_args(parser)
+    parser.set_defaults(func=cmd_optimize)
+    sub = parser.add_subparsers(dest="cmd")
+
+    p = sub.add_parser("probe", help="探测设备 (CUDA/OpenGL/CPU)")
+    p.set_defaults(func=cmd_probe)
+
+    p = sub.add_parser("optimize", help="运行差分进化优化")
+    _add_opt_args(p)
     p.set_defaults(func=cmd_optimize)
 
     p = sub.add_parser("eval", help="单点评估")

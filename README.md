@@ -49,11 +49,14 @@ hsflow --config configs/default.json --export-stl --export-png --save-result res
 
 ```bash
 # 单节点 4 卡
-torchrun --nproc_per_node=4 launch_cluster.py --config configs/cluster.json
+torchrun --nproc_per_node=4 -m hsflow.launch_cluster --config configs/cluster.json
+
+# 等价方式 (安装后)
+hsflow-cluster --config configs/cluster.json
 
 # 双节点 8 卡 (需免密 SSH + 共享文件系统)
 torchrun --nnodes=2 --nproc_per_node=4 --rdzv_backend=c10d --rdzv_endpoint=node1:29500 \
-  launch_cluster.py --config configs/cluster.json
+  -m hsflow.launch_cluster --config configs/cluster.json
 ```
 
 ### GUI 可视化
@@ -61,7 +64,7 @@ torchrun --nnodes=2 --nproc_per_node=4 --rdzv_backend=c10d --rdzv_endpoint=node1
 ```bash
 hsflow-gui
 # 或
-python gui_main.py
+python -m hsflow.gui_main
 ```
 
 ## 配置文件说明
@@ -108,6 +111,7 @@ hsflow/
 ├── render.py        # OpenGL 离屏渲染 (moderngl/numpy 软光栅回退)
 ├── cli_main.py      # CLI 入口
 ├── gui_main.py      # Qt GUI 入口 (PySide6/PyQt6)
+├── launch_cluster.py # torchrun 分布式启动入口
 ├── compat.py        # 跨平台兼容、随机种子、UTF-8
 └── __init__.py      # 版本、公开 API
 ```

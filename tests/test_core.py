@@ -177,7 +177,8 @@ class TestOptimizer(unittest.TestCase):
         from hsflow.optimizer import HypersonicOptimizer
         params = {"device": "cpu", "checkpoint_dir": tempfile.gettempdir()}
         opt = HypersonicOptimizer(params)
-        self.assertEqual(opt.bounds_rigid, [(0.05, 0.2)] * 10 + [(1, 8)])
+        self.assertEqual(opt.bounds_rigid,
+                         [(0.05, 0.2)] * 5 + [(-0.2, -0.05)] * 5 + [(1, 8)])
         self.assertIsNotNone(opt.x0_rigid)
 
     def test_checkpoint_roundtrip(self):

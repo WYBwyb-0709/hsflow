@@ -12,7 +12,7 @@ echo "============================================"
 echo
 
 echo "[1/3] 安装依赖..."
-pip install -q -e ".[dev]" 2>&1 | tail -5 || pip install -q numpy scipy torch Pillow scikit-learn
+pip install -q -e ".[dev]" 2>&1 | tail -5 || pip install -q numpy scipy torch Pillow
 
 echo
 echo "[2/3] 运行核心测试..."

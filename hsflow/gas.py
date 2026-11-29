@@ -100,25 +100,28 @@ def _clamp_T(t, like):
 
 
 def real_gas_T_from_e_torch(e, max_iter=120, tol=1e-8):
-    """由内能解温度: 阻尼 Newton + 二分兜底 (向量化)。"""
+    """由内能解温度: 阻尼 Newton + 二分兜底 (向量化)。
+
+    收敛判断每 10 次迭代才做一次 host 同步, GPU 上避免逐迭代 stall。
+    """
     T = _clamp_T(e / (GAMMA * R / (GAMMA - 1)), e)
     best_T = T.clone()
     best_res = torch.full_like(e, float("inf"))
-    for _ in range(max_iter):
+    chk = 10 if e.device.type == "cuda" else 1  # CPU 同步免费, GPU 降频
+    for k in range(max_iter):
         cv = real_gas_cv_torch(T)
         residual = real_gas_e_torch(T) - e
-        mask = torch.abs(residual) < best_res
-        best_res = torch.where(mask, torch.abs(residual), best_res)
+        abs_res = torch.abs(residual)
+        mask = abs_res < best_res
+        best_res = torch.where(mask, abs_res, best_res)
         best_T = torch.where(mask, T, best_T)
-        if float(torch.max(torch.abs(residual))) < tol:
+        if k % chk == 0 and float(best_res.max()) < tol:
             break
         T_new = _clamp_T(T - 0.5 * residual / (cv + 1e-12), e)
-        if float(torch.max(torch.abs(real_gas_e_torch(T_new) - e))) > \
-           float(torch.max(torch.abs(residual))):
-            T = (T + T_new) / 2
-        else:
-            T = T_new
-    if float(torch.max(torch.abs(real_gas_e_torch(T) - e))) > 1e-6:
+        # 逐元素阻尼: 若步后误差变大则取半步 (避免全局同步)
+        step_err = torch.abs(real_gas_e_torch(T_new) - e)
+        T = torch.where(step_err > abs_res, 0.5 * (T + T_new), T_new)
+    if float(torch.abs(real_gas_e_torch(best_T) - e).max()) > 1e-6:
         T_low = torch.full_like(e, T_MIN)
         T_high = torch.full_like(e, T_MAX)
         for _ in range(60):  # 2^-60*(4000K) 已远低于容差
@@ -127,6 +130,8 @@ def real_gas_T_from_e_torch(e, max_iter=120, tol=1e-8):
             T_high = torch.where(over, T_mid, T_high)
             T_low = torch.where(over, T_low, T_mid)
         T = torch.where(best_res < 1e-4, best_T, 0.5 * (T_low + T_high))
+    else:
+        T = best_T
     return T
 
 
@@ -135,26 +140,29 @@ def real_gas_T_from_p_rho_torch(p, rho, max_iter=150, tol=1e-8):
     T = _clamp_T(p / (rho * R), p)
     best_T = T.clone()
     best_res = torch.full_like(p, float("inf"))
-    for _ in range(max_iter):
+    chk = 10 if p.device.type == "cuda" else 1  # CPU 同步免费, GPU 降频
+    for k in range(max_iter):
         cp = real_gas_cp_torch(T)
         cv = real_gas_cv_torch(T)
         gamma = cp / cv
         e = real_gas_e_torch(T)
         f = (gamma - 1) * rho * e - p
-        mask = torch.abs(f) < best_res
-        best_res = torch.where(mask, torch.abs(f), best_res)
+        abs_f = torch.abs(f)
+        mask = abs_f < best_res
+        best_res = torch.where(mask, abs_f, best_res)
         best_T = torch.where(mask, T, best_T)
-        if float(torch.max(torch.abs(f))) < tol:
+        if k % chk == 0 and float(best_res.max()) < tol:
             break
         cp_dT = RG_A1 + 2 * RG_A2 * T + 3 * RG_A3 * T ** 2
         dgamma_dT = -R * cp_dT / (cv ** 2)
         df_dT = rho * ((gamma - 1) * cv + e * dgamma_dT)
         T_new = _clamp_T(T - 0.5 * f / (df_dT + 1e-12), p)
-        if float(torch.max(torch.abs(real_gas_e_torch(T_new) - e))) > \
-           float(torch.max(torch.abs(f))):
-            T = (T + T_new) / 2
-        else:
-            T = T_new
+        # 逐元素阻尼 (无全局同步)
+        step_err = torch.abs(real_gas_e_torch(T_new) - e)
+        T = torch.where(step_err > abs_f, 0.5 * (T + T_new), T_new)
+    # 绝大多数元素已收敛: 只有未收敛的少数点才走二分兜底
+    if not bool((best_res >= 1e-4).any()):
+        return best_T
     T_low = torch.full_like(p, T_MIN)
     T_high = torch.full_like(p, T_MAX)
     for _ in range(60):
